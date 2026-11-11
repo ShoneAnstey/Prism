@@ -18,41 +18,102 @@ const escapeHtml = (unsafe) => {
         .replace(/'/g, "&#039;");
 };
 
-// Basic HTML Sanitizer for Article Content (removes scripts/handlers)
-const sanitizeHtml = (html) => {
+// HTML sanitizer for article content, which is untrusted feed markup.
+// Allowlist-based: only the tags and attributes named below survive. Everything
+// else is removed — unknown tags are unwrapped (their text is kept), the ones in
+// SANITIZE_DROP_TAGS are deleted with their contents — so `style`/`class`/`id`,
+// event handlers, <style>, forms, SVG/MathML and embeds can never reach the page.
+const SANITIZE_ALLOWED_TAGS = new Set([
+    "a", "abbr", "article", "aside", "audio", "b", "blockquote", "br", "caption", "cite",
+    "code", "col", "colgroup", "dd", "del", "details", "div", "dl", "dt", "em",
+    "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header",
+    "hr", "i", "img", "ins", "kbd", "li", "mark", "ol", "p", "picture", "pre", "q",
+    "s", "section", "small", "source", "span", "strong", "sub", "summary", "sup",
+    "table", "tbody", "td", "tfoot", "th", "thead", "time", "tr", "u", "ul", "video",
+]);
+const SANITIZE_DROP_TAGS = new Set([
+    "script", "style", "iframe", "frame", "frameset", "object", "embed", "applet",
+    "form", "input", "button", "select", "option", "textarea", "template", "noscript",
+    "svg", "math", "head", "title", "base", "meta", "link", "dialog", "canvas",
+]);
+const SANITIZE_GLOBAL_ATTRS = new Set(["title", "lang", "dir"]);
+const SANITIZE_TAG_ATTRS = {
+    a: ["href"],
+    img: ["src", "srcset", "alt", "width", "height"],
+    source: ["src", "srcset", "type", "media"],
+    video: ["src", "poster", "controls", "width", "height"],
+    audio: ["src", "controls"],
+    td: ["colspan", "rowspan"],
+    th: ["colspan", "rowspan", "scope"],
+    ol: ["start", "reversed"],
+    time: ["datetime"],
+    blockquote: ["cite"],
+    q: ["cite"],
+};
+const SANITIZE_URL_ATTRS = new Set(["href", "src", "poster", "cite"]);
+
+// `baseUrl` (the article or feed URL) resolves relative links and images, which
+// would otherwise point into the extension itself.
+const sanitizeHtml = (html, baseUrl = null) => {
     if (!html) return "";
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(html, "text/html");
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const HTML_NS = "http://www.w3.org/1999/xhtml";
 
-    const getUrlScheme = (value) => {
-        const m = String(value || "").trim().match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
-        return m ? m[1].toLowerCase() : null;
+    const safeUrl = (value, allowMailto) => {
+        const v = String(value || "").trim();
+        if (allowMailto && /^mailto:/i.test(v)) return v;
+        return resolveSafeHttpUrl(v, baseUrl); // http(s) only; null otherwise
     };
+    const safeSrcset = (value) =>
+        String(value || "")
+            .split(",")
+            .map((candidate) => {
+                const [url, ...descriptor] = candidate.trim().split(/\s+/);
+                const safe = safeUrl(url, false);
+                return safe ? [safe, ...descriptor].join(" ") : null;
+            })
+            .filter(Boolean)
+            .join(", ");
 
-    // Remove dangerous tags
-    const badTags = ["script", "iframe", "object", "embed", "form", "base", "head", "meta", "link"];
-    badTags.forEach(tag => {
-        doc.querySelectorAll(tag).forEach(n => n.remove());
-    });
+    // Static snapshot: nodes removed or unwrapped along the way are skipped or
+    // still visited (their children stay in the snapshot).
+    for (const el of Array.from(doc.body.querySelectorAll("*"))) {
+        if (!el.isConnected) continue;
+        const tag = el.localName;
 
-    // Remove dangerous attributes (on*, scriptable schemes, non-http(s) URIs)
-    doc.querySelectorAll("*").forEach(el => {
-        const attrs = Array.from(el.attributes);
-        for (const attr of attrs) {
-            const attrName = attr.name.toLowerCase();
-            const attrValue = attr.value.trim();
-            const lowerValue = attrValue.toLowerCase();
-            const scheme = getUrlScheme(attrValue);
-
-            if (attrName.startsWith("on") ||
-                lowerValue.startsWith("javascript:") ||
-                lowerValue.startsWith("data:") ||
-                lowerValue.startsWith("vbscript:") ||
-                (scheme && !["http", "https", "mailto"].includes(scheme))) {
-                el.removeAttribute(attr.name);
-            }
+        if (el.namespaceURI !== HTML_NS || SANITIZE_DROP_TAGS.has(tag)) {
+            el.remove();
+            continue;
         }
-    });
+        if (!SANITIZE_ALLOWED_TAGS.has(tag)) {
+            el.replaceWith(...el.childNodes);
+            continue;
+        }
+
+        const allowed = SANITIZE_TAG_ATTRS[tag] || [];
+        for (const attr of Array.from(el.attributes)) {
+            const name = attr.name.toLowerCase();
+            if (!SANITIZE_GLOBAL_ATTRS.has(name) && !allowed.includes(name)) {
+                el.removeAttribute(attr.name);
+                continue;
+            }
+            let value = null;
+            if (SANITIZE_URL_ATTRS.has(name)) value = safeUrl(attr.value, name === "href");
+            else if (name === "srcset") value = safeSrcset(attr.value);
+            else continue;
+            if (value) el.setAttribute(attr.name, value);
+            else el.removeAttribute(attr.name);
+        }
+
+        if (tag === "a") {
+            // Open in a new tab instead of replacing the reader, with no opener.
+            el.setAttribute("target", "_blank");
+            el.setAttribute("rel", "noopener noreferrer");
+        } else if (tag === "img") {
+            el.setAttribute("loading", "lazy");
+            el.setAttribute("referrerpolicy", "no-referrer");
+        }
+    }
 
     return doc.body.innerHTML;
 };
@@ -258,7 +319,7 @@ function openArticleReader(article, articleList, index) {
                 ${article.date ? `<span>• ${escapeHtml(article.date)}</span>` : ""}
             </div>
             <h1 class="reader-title">${escapeHtml(article.title || "Untitled")}</h1>
-            <div class="reader-content">${sanitizeHtml(article.content) || "<p>No content available for this article. Click 'Open' to view the full article.</p>"}</div>
+            <div class="reader-content">${sanitizeHtml(article.content, article.link || article.feedUrl) || "<p>No content available for this article. Click 'Open' to view the full article.</p>"}</div>
         </div>
     `;
 

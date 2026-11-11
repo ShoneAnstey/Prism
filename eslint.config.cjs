@@ -43,5 +43,10 @@ module.exports = [
       "no-unused-vars": ["warn", { argsIgnorePattern: "^_" }],
       "no-console": "off"
     }
+  },
+  {
+    // viewer.js and tts.js are ES modules (viewer imports tts).
+    files: ["viewer.js", "tts.js"],
+    languageOptions: { sourceType: "module" }
   }
 ];
