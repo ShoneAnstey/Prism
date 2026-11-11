@@ -19,7 +19,7 @@ async function getXmlContent(url) {
   if (!safeUrl) {
     throw new Error("Unsupported URL scheme (http/https only)");
   }
-  const response = await fetch(safeUrl);
+  const response = await fetch(safeUrl, { signal: AbortSignal.timeout(15000) });
   if (!response.ok) {
     throw new Error(`HTTP error! status: ${response.status}`);
   }
@@ -116,7 +116,7 @@ async function getXmlContent(url) {
       const safeTabUrl = resolveSafeHttpUrl(tab.url);
       if (!safeTabUrl) throw new Error("Not an http(s) page");
 
-      const response = await fetch(safeTabUrl, { method: 'HEAD' });
+      const response = await fetch(safeTabUrl, { method: 'HEAD', signal: AbortSignal.timeout(8000) });
       const contentType = response.headers.get("content-type") || "";
 
       if (contentType.includes("xml") || tab.url.endsWith(".xml") || tab.url.endsWith(".rss")) {

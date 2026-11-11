@@ -5,6 +5,8 @@
  * Transforms raw XML into a Smart Content Browser.
  */
 
+import { speak as ttsSpeak, stop as ttsStop, isAvailable as ttsAvailable } from "./tts.js";
+
 // --- SECURITY HELPERS ---
 
 // Global HTML Escaper (prevents XSS in titles/attributes)
@@ -148,6 +150,24 @@ function formatLabel(tagName) {
         .replace(/[-_]/g, " ")
         .replace(/([a-z])([A-Z])/g, "$1 $2")
         .replace(/\b\w/g, (char) => char.toUpperCase());
+}
+
+// Article link for an RSS <item> or Atom <entry>.
+// RSS: <link>url</link> (text content). Atom: <link href=...> with
+// possibly several rels — prefer rel="alternate" (or no rel) over
+// rel="self"/"enclosure", which point at the feed itself.
+function getItemLink(item) {
+    let fallback = null;
+    for (const l of item.querySelectorAll("link")) {
+        const text = (l.textContent || "").trim();
+        if (text) return text; // RSS style
+        const href = l.getAttribute("href");
+        if (!href) continue;
+        const rel = l.getAttribute("rel");
+        if (!rel || rel === "alternate") return href; // Atom article link
+        if (!fallback) fallback = href;
+    }
+    return fallback;
 }
 
 // Extract image from HTML string (found in description/content)
@@ -466,10 +486,53 @@ function renderGeneric(node, level = 0) {
 }
 
 
+// Some feeds (e.g. PCWorld's RSS 0.92 index feed) ship a single wrapper
+// <item> whose description is a full HTML page; the real articles live inside
+// it as <article class="item"> blocks, mixed with category nav links we don't
+// want. Pull those embedded articles out into proper entries.
+function extractEmbeddedArticles(html, feedUrl, feedTitle) {
+    const out = [];
+    if (!html || !/<article[\s>]/i.test(html)) return out;
+
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const blocks = doc.querySelectorAll(
+        "article.item, .articleFeed article, article[role='article']"
+    );
+
+    blocks.forEach((art) => {
+        const a = art.querySelector("h3 a[href], h2 a[href], .item-text a[href]");
+        const href = a?.getAttribute("href");
+        const itemTitle = a?.textContent?.trim();
+        if (!href || !itemTitle) return;
+
+        let link = href;
+        try { link = new URL(href, feedUrl).toString(); } catch { /* keep raw */ }
+
+        const excerpt = art.querySelector(".item-excerpt, .excerpt, p")?.textContent?.trim() || "";
+        const image = art.querySelector("img")?.getAttribute("src") || extractImage(art.innerHTML) || "";
+        const dateText = art.querySelector(".item-date, time, .date")?.textContent?.replace(/\s+/g, " ").trim() || "";
+        const textSummary = excerpt.substring(0, 150) + (excerpt.length > 150 ? "..." : "");
+
+        out.push({
+            title: itemTitle,
+            link,
+            content: excerpt,
+            date: dateText,
+            originalDate: null,
+            feedTitle,
+            feedUrl,
+            image,
+            description: excerpt,
+            textSummary
+        });
+    });
+
+    return out;
+}
+
 // Full Grid Renderer for RSS/Atom
 function renderSmartFeed(root, type, feedUrl) {
     const container = document.createElement("div");
-
     // A. Extract Channel Metadata
     let channel = type === "rss" ? root.querySelector("channel") : root;
     let title = channel.querySelector("title")?.textContent;
@@ -492,7 +555,7 @@ function renderSmartFeed(root, type, feedUrl) {
     // First pass: Extract data
     items.forEach((item) => {
         const itemTitle = item.querySelector("title")?.textContent || "No Title";
-        const itemLink = item.querySelector("link")?.textContent || item.querySelector("link")?.getAttribute("href");
+        const itemLink = getItemLink(item);
         const itemDate = item.querySelector("pubDate")?.textContent || item.querySelector("updated")?.textContent || item.querySelector("date")?.textContent;
 
         let fullContent = "";
@@ -501,6 +564,16 @@ function renderSmartFeed(root, type, feedUrl) {
         if (!fullContent) fullContent = item.querySelector("content")?.textContent || "";
 
         let itemDesc = item.querySelector("description")?.textContent || item.querySelector("summary")?.textContent || fullContent || "";
+
+        // Index-style feeds embed their real articles as HTML inside one item.
+        // Expand those into individual entries (and skip the wrapper + its
+        // category nav links) instead of rendering one useless card.
+        const embedded = extractEmbeddedArticles(itemDesc, feedUrl, feedTitle);
+        if (embedded.length >= 2) {
+            allArticles.push(...embedded);
+            return;
+        }
+
         let itemImage = extractImage(itemDesc);
 
         // Try <enclosure> for image
@@ -630,16 +703,21 @@ function renderSmartFeed(root, type, feedUrl) {
             ttsBtn.style.cssText = "padding:4px 10px; font-size:1rem; min-width:auto;";
             ttsBtn.addEventListener("click", (e) => {
                 e.stopPropagation();
+                if (!ttsAvailable()) return;
                 if (window.speechSynthesis.speaking) {
-                    window.speechSynthesis.cancel();
+                    ttsStop();
                     ttsBtn.textContent = "🔊";
                     return;
                 }
-                const utterance = new SpeechSynthesisUtterance(article.title + ". " + article.textSummary);
-                utterance.rate = 1.0;
-                utterance.onend = () => { ttsBtn.textContent = "🔊"; };
-                utterance.onstart = () => { ttsBtn.textContent = "⏸️"; };
-                window.speechSynthesis.speak(utterance);
+                ttsBtn.textContent = "⏸️";
+                ttsSpeak(article.title + ". " + article.textSummary);
+                // The module owns the utterance, so poll to restore the icon when done.
+                const poll = setInterval(() => {
+                    if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+                        ttsBtn.textContent = "🔊";
+                        clearInterval(poll);
+                    }
+                }, 500);
             });
             footer.appendChild(ttsBtn);
 
@@ -794,6 +872,106 @@ async function removeSubscription(url) {
     const subs = await getSubscriptions();
     const filtered = subs.filter(s => s.url !== url);
     await chrome.storage.local.set({ subscriptions: filtered });
+}
+
+// Resolve a user-entered URL to a real feed: if it's already an RSS/Atom
+// feed, return it with its title; otherwise treat it as a web page and try
+// to discover a <link rel="alternate"> feed reference.
+async function resolveFeedFromInput(rawUrl) {
+    const safeUrl = resolveSafeHttpUrl(rawUrl);
+    if (!safeUrl) throw new Error("Invalid URL (http/https only)");
+
+    const res = await fetch(safeUrl, { signal: AbortSignal.timeout(15000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = await res.text();
+    const parser = new DOMParser();
+
+    // Is the fetched document itself a feed?
+    const xml = parser.parseFromString(text, "text/xml");
+    const root = xml.documentElement;
+    if (root && !root.querySelector("parsererror")) {
+        const tag = root.tagName.toLowerCase();
+        if (tag === "rss" || tag === "feed" || tag === "rdf:rdf") {
+            const title = xml.querySelector("channel > title, feed > title")?.textContent?.trim();
+            return { url: safeUrl, title: title || safeUrl };
+        }
+    }
+
+    // Otherwise treat it as an HTML page and look for a feed link.
+    const html = parser.parseFromString(text, "text/html");
+    const link = html.querySelector(
+        'link[rel="alternate"][type*="rss"], link[rel="alternate"][type*="atom"], link[rel="alternate"][type*="xml"]'
+    );
+    const href = link?.getAttribute("href");
+    if (!href) throw new Error("No RSS/Atom feed found at that URL");
+
+    const feedUrl = resolveSafeHttpUrl(new URL(href, safeUrl).toString());
+    if (!feedUrl) throw new Error("Discovered feed URL is invalid");
+    const title = link.getAttribute("title") || html.querySelector("title")?.textContent?.trim();
+    return { url: feedUrl, title: title || feedUrl };
+}
+
+// Small "Add Feed" dialog: paste a feed (or site) URL to subscribe directly.
+function showAddFeedModal() {
+    document.querySelector(".add-feed-backdrop")?.remove();
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "add-feed-backdrop";
+    backdrop.style.cssText = "position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.7);display:flex;align-items:center;justify-content:center;backdrop-filter:blur(4px);";
+    backdrop.addEventListener("click", (e) => { if (e.target === backdrop) backdrop.remove(); });
+
+    const modal = document.createElement("div");
+    modal.style.cssText = "background:var(--card-bg);border:1px solid var(--border-color);border-radius:16px;padding:28px;max-width:440px;width:90%;position:relative;box-shadow:0 20px 60px rgba(0,0,0,0.5);";
+    modal.innerHTML = `
+        <button class="add-feed-close" style="position:absolute;top:10px;right:14px;background:none;border:none;color:var(--text-secondary);font-size:1.3rem;cursor:pointer;">✕</button>
+        <h3 style="margin:0 0 4px;color:var(--text-primary);font-size:1.1rem;">➕ Add Feed</h3>
+        <p style="margin:0 0 16px;color:var(--text-secondary);font-size:0.85rem;">Paste an RSS/Atom feed URL or a website address.</p>
+        <input type="url" id="add-feed-input" placeholder="https://example.com/feed.xml"
+            style="width:100%;box-sizing:border-box;background:var(--bg-color);border:1px solid var(--border-color);border-radius:8px;padding:10px 12px;color:var(--text-primary);font-size:0.9rem;outline:none;">
+        <div id="add-feed-status" style="min-height:18px;margin-top:8px;font-size:0.8rem;color:var(--text-secondary);"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+            <button id="add-feed-cancel" class="action-btn">Cancel</button>
+            <button id="add-feed-submit" class="action-btn" style="background:var(--accent-color);color:#fff;">Add</button>
+        </div>
+    `;
+    backdrop.appendChild(modal);
+    document.body.appendChild(backdrop);
+
+    const input = modal.querySelector("#add-feed-input");
+    const statusEl = modal.querySelector("#add-feed-status");
+    const submitBtn = modal.querySelector("#add-feed-submit");
+    input.focus();
+
+    const submit = async () => {
+        const value = input.value.trim();
+        if (!value) { statusEl.textContent = "Please enter a URL."; return; }
+        submitBtn.disabled = true;
+        statusEl.style.color = "var(--text-secondary)";
+        statusEl.textContent = "Looking for a feed…";
+        try {
+            const { url, title } = await resolveFeedFromInput(value);
+            const added = await addSubscription(url, title);
+            if (!added) {
+                statusEl.style.color = "#f59e0b";
+                statusEl.textContent = "You're already subscribed to that feed.";
+                submitBtn.disabled = false;
+                return;
+            }
+            statusEl.style.color = "#22c55e";
+            statusEl.textContent = `Added "${title}"!`;
+            showToast(`➕ Subscribed to ${title}`);
+            setTimeout(() => { backdrop.remove(); window.location.reload(); }, 700);
+        } catch (err) {
+            statusEl.style.color = "#ef4444";
+            statusEl.textContent = "Couldn't add feed: " + err.message;
+            submitBtn.disabled = false;
+        }
+    };
+
+    submitBtn.addEventListener("click", submit);
+    input.addEventListener("keydown", (e) => { if (e.key === "Enter") submit(); });
+    modal.querySelector(".add-feed-close").addEventListener("click", () => backdrop.remove());
+    modal.querySelector("#add-feed-cancel").addEventListener("click", () => backdrop.remove());
 }
 
 // --- OPML IMPORT / EXPORT ---
@@ -955,6 +1133,11 @@ async function trackArticleRead(_feedTitle) {
 function renderDashboard(subscriptions) {
     const container = document.createElement("div");
 
+    // Resolves once the async feed fetches finish and the layout is built.
+    // Lets callers (e.g. auto-refresh) build offscreen and swap in when ready.
+    let markReady;
+    container.ready = new Promise((resolve) => { markReady = resolve; });
+
     // Hide the default navbar — hero replaces it on dashboard
     const defaultHeader = document.querySelector(".header");
     if (defaultHeader) defaultHeader.style.display = "none";
@@ -987,6 +1170,7 @@ function renderDashboard(subscriptions) {
                     <span style="opacity:0.6; font-size:0.8rem; color:var(--text-secondary);">${subscriptions.length} feed${subscriptions.length !== 1 ? 's' : ''}</span>
                 </div>
                 <div style="display:flex; align-items:center; gap:6px;">
+                    <button class="action-btn" id="btn-add-feed">➕ Add</button>
                     <button class="action-btn" id="btn-import-opml">📥 Import</button>
                     <button class="action-btn" id="btn-export-opml">📤 Export</button>
                     <button class="action-btn" id="btn-manage-keywords">🏷️ Watchlist</button>
@@ -1115,10 +1299,12 @@ function renderDashboard(subscriptions) {
         const importBtn = document.getElementById("btn-import-opml");
         const exportBtn = document.getElementById("btn-export-opml");
         const keywordBtn = document.getElementById("btn-manage-keywords");
+        const addFeedBtn = document.getElementById("btn-add-feed");
         const statsWidget = document.getElementById("stats-widget");
 
         if (importBtn) importBtn.addEventListener("click", () => opmlInput.click());
         if (exportBtn) exportBtn.addEventListener("click", () => exportOPML(subscriptions));
+        if (addFeedBtn) addFeedBtn.addEventListener("click", () => showAddFeedModal());
 
         // Keywords modal
         if (keywordBtn) keywordBtn.addEventListener("click", () => showKeywordModal());
@@ -1348,30 +1534,47 @@ function renderDashboard(subscriptions) {
         `;
 
         try {
-            // Live Fetch!
-            const response = await fetch(sub.url);
+            // Live fetch — bounded, so one dead feed can't stall the
+            // whole dashboard (cards render after Promise.all).
+            const response = await fetch(sub.url, { signal: AbortSignal.timeout(10000) });
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const text = await response.text();
             const doc = parser.parseFromString(text, "text/xml");
 
-            // Get items for Daily Mix (Top 3 from each feed)
-            const entries = Array.from(doc.querySelectorAll("item, entry")).slice(0, 3);
-            entries.forEach(entry => {
-                mixItems.push({
+            // Index-style feeds (e.g. PCWorld) wrap their real articles as HTML
+            // inside one item. Expand those; otherwise use the items directly.
+            const rawEntries = Array.from(doc.querySelectorAll("item, entry"));
+            const firstDesc = rawEntries[0]?.querySelector("description, summary")?.textContent || "";
+            const embedded = extractEmbeddedArticles(firstDesc, sub.url, sub.title);
+
+            let dailyArticles;
+            if (embedded.length >= 2) {
+                dailyArticles = embedded.slice(0, 3).map(a => ({
+                    feedTitle: sub.title,
+                    feedUrl: sub.url,
+                    title: a.title,
+                    link: a.link,
+                    desc: a.description,
+                    date: a.date,
+                    image: a.image
+                }));
+            } else {
+                dailyArticles = rawEntries.slice(0, 3).map(entry => ({
                     feedTitle: sub.title,
                     feedUrl: sub.url,
                     title: entry.querySelector("title")?.textContent || "No Title",
-                    link: entry.querySelector("link")?.textContent || entry.querySelector("link")?.getAttribute("href"),
+                    link: getItemLink(entry),
                     desc: entry.querySelector("description, summary")?.textContent || "",
                     date: entry.querySelector("pubDate")?.textContent || entry.querySelector("updated")?.textContent,
-                    // Try to extract image same way
                     image: extractImageFromItem(entry)
-                });
-            });
+                }));
+            }
+            dailyArticles.forEach(a => mixItems.push(a));
 
-            // Get first item
-            const item = entries[0];
+            // Get first item for the feed summary card
+            const item = rawEntries[0];
             if (item) {
-                const title = item.querySelector("title")?.textContent || sub.title;
+                const title = (embedded.length >= 2 ? embedded[0].title : item.querySelector("title")?.textContent) || sub.title;
 
                 // Date Extraction
                 const dateStr = item.querySelector("pubDate")?.textContent || item.querySelector("updated")?.textContent;
@@ -1449,7 +1652,8 @@ function renderDashboard(subscriptions) {
 
             try {
                 // Fetch the feed dynamically
-                const response = await fetch(sub.url);
+                const response = await fetch(sub.url, { signal: AbortSignal.timeout(15000) });
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 const xmlText = await response.text();
 
                 // Save as current xmlData (so refresh works)
@@ -1688,17 +1892,22 @@ function renderDashboard(subscriptions) {
                 ttsBtn.style.cssText = btnStyle;
                 ttsBtn.addEventListener("click", (e) => {
                     e.stopPropagation();
+                    if (!ttsAvailable()) return;
                     if (window.speechSynthesis.speaking) {
-                        window.speechSynthesis.cancel();
+                        ttsStop();
                         ttsBtn.textContent = "🔊";
                         return;
                     }
                     const plainDesc = p.desc.replace(/<[^>]*>/g, '');
-                    const utterance = new SpeechSynthesisUtterance(p.title + ". " + plainDesc);
-                    utterance.rate = 1.0;
-                    utterance.onend = () => { ttsBtn.textContent = "🔊"; };
-                    utterance.onstart = () => { ttsBtn.textContent = "⏸️"; };
-                    window.speechSynthesis.speak(utterance);
+                    ttsBtn.textContent = "⏸️";
+                    ttsSpeak(p.title + ". " + plainDesc);
+                    // The module owns the utterance, so poll to restore the icon when done.
+                    const poll = setInterval(() => {
+                        if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
+                            ttsBtn.textContent = "🔊";
+                            clearInterval(poll);
+                        }
+                    }, 500);
                 });
                 footer.appendChild(ttsBtn);
 
@@ -1880,7 +2089,8 @@ function renderDashboard(subscriptions) {
             console.warn("Particles failed", e);
         }
 
-    });
+        markReady();
+    }).catch(() => markReady());
 
     return container;
 }
@@ -2043,6 +2253,27 @@ function renderDashboard(subscriptions) {
             loading.classList.add("hidden");
             app.classList.remove("hidden");
             header.appendChild(closeBtn); // Ensure X is far-right
+
+            // Auto-refresh the dashboard in the background (no page reload).
+            // Builds a fresh copy offscreen and swaps it in only once its feeds
+            // have finished fetching, so there's no loading flash or scroll jump.
+            const AUTO_REFRESH_MS = 10 * 60 * 1000; // every 10 minutes
+            setInterval(async () => {
+                // Skip while audio is playing so we don't interrupt listening.
+                if (window.speechSynthesis && window.speechSynthesis.speaking) return;
+                try {
+                    const freshSubs = await getSubscriptions();
+                    const next = renderDashboard(freshSubs);
+                    await next.ready;
+                    // Bail if the user navigated away mid-refresh.
+                    if (!document.body.contains(content)) return;
+                    const scrollY = window.scrollY;
+                    content.replaceChildren(next);
+                    window.scrollTo(0, scrollY);
+                } catch (e) {
+                    console.warn("Dashboard auto-refresh failed", e);
+                }
+            }, AUTO_REFRESH_MS);
             return;
         }
 
