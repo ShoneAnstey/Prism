@@ -1,5 +1,8 @@
 # ⚡ Prism Reader
 
+> **No longer maintained (December 2026).** Prism Reader works as of v0.2.4 but gets no further updates or
+> security fixes. The code stays here, public domain as before, for anyone who wants to use or fork it.
+
 **A beautiful RSS/Atom/XML reader extension for Chrome and Edge.**
 
 Prism Reader transforms raw XML feeds into an elegant, visual reading experience — complete with a dashboard, reading stats, keyword watchlist, and more.
